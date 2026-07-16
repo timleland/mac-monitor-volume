@@ -1,123 +1,82 @@
 # Mac Monitor Volume
 
-Mac Monitor Volume is an experimental macOS audio proxy for external displays
-with DDC/CI-controllable speakers. It makes the normal macOS volume slider,
-mute control, and keyboard volume keys available while audio plays through the
-monitor.
+Use the normal macOS volume slider, mute control, and keyboard volume keys with
+compatible external monitor speakers.
 
-macOS normally treats HDMI and DisplayPort audio as fixed-volume digital
-outputs. This project publishes a controllable virtual output, forwards its
-audio to the physical display, and translates macOS volume changes into MCCS
-DDC/CI speaker-volume commands.
+macOS usually treats HDMI and DisplayPort audio as fixed-volume output. Mac
+Monitor Volume adds a new audio output named after your monitor with
+`(Controlled)` at the end.
+
+Read the [step-by-step guide on timleland.com](https://timleland.com/use-macos-volume-slider-with-external-monitor-speakers/)
+or follow the instructions below.
+
+An [older guide](https://timleland.com/how-to-control-macbook-volume-when-connected-to-external-display/)
+recommended MonitorControl, which is a mature choice if you also want features
+such as display brightness control. Mac Monitor Volume is a better fit if you
+only want your monitor speakers to work with the volume controls already built
+into macOS, without a separate menu bar app.
 
 > [!WARNING]
-> This is preview software. It installs a user-space Core Audio HAL driver,
-> restarts Core Audio during installation, and uses a private Apple API for DDC
-> transport. Review the source and current limitations before installing it.
+> This is preview software. Setup installs a Core Audio driver and background
+> helper, asks for an administrator password, and briefly restarts audio.
 
-## How it works
+## Before you install
 
-The project has two runtime components:
+You need:
 
-1. `MacMonitorVolume.driver` publishes an output-only, two-channel virtual Core
-   Audio device with native volume and mute controls. It buffers the mixed
-   output inside the driver.
-2. `MacMonitorVolumeAgent` detects a physical HDMI, DisplayPort, or Thunderbolt
-   monitor output, forwards buffered audio to it, and maps native volume changes
-   to the monitor's DDC/CI speaker-volume control.
-
-The controlled output inherits the detected display name, such as
-`Monitor Name (Controlled)`. Detection does not match on vendor or model names.
-The agent does not open an audio input device, so microphone permission is not
-required.
-
-## Compatibility
-
-- Apple Silicon Mac
-- macOS 13 or later
-- Two-channel, 48 kHz HDMI, DisplayPort, or Thunderbolt monitor audio
-- A display that implements MCCS speaker volume (`VCP 0x62`)
+- An Apple Silicon Mac running macOS 13 or later
+- A monitor with built-in speakers connected over HDMI, DisplayPort, or
+  Thunderbolt
 - DDC/CI enabled in the monitor's on-screen settings
+- Xcode or Apple's Xcode Command Line Tools
 
-Direct display connections are the most reliable. Some docks, adapters, and
-KVMs pass audio but block DDC/CI commands. USB and Bluetooth speakers generally
-already expose native macOS volume controls and do not need this project.
-
-## Build
-
-Install Xcode or the Xcode Command Line Tools, then from a source checkout run:
-
-```sh
-cd mac-monitor-volume
-make
-```
-
-Useful non-destructive checks:
-
-```sh
-make probe        # Read the monitor's current DDC/CI volume
-make probe-write  # Write the same value back as a transport test
-```
-
-`make probe-write` does not intentionally change the current volume.
+A direct monitor connection works best. Some docks, adapters, and KVMs carry
+audio but block monitor volume commands.
 
 ## Install
 
-Close or pause latency-sensitive audio, then run:
+Open Terminal and run:
 
 ```sh
+git clone https://github.com/timleland/mac-monitor-volume.git
+cd mac-monitor-volume
 ./scripts/setup.sh
 ```
 
-Choose **Install or update**. The script explains each system change before it
-asks for administrator authorization. It builds the source, installs the HAL
-bundle and helper, restarts Core Audio, and plays one short macOS sound. It only
-reports success after non-silent audio is submitted to the detected physical
-monitor output.
+Choose **Install or update** and follow the prompts. Setup will build and
+install everything it needs.
 
-If needed, select the output ending in `(Controlled)` from Control Center →
-Sound.
+When setup finishes, open **Control Center → Sound** and select the output with
+**(Controlled)** after your monitor's name.
+
+If Terminal says developer tools are missing, run this command, finish the
+installation, and then run `./scripts/setup.sh` again:
+
+```sh
+xcode-select --install
+```
 
 ## Diagnose or uninstall
 
-Run the same interactive script and choose **Diagnose** or **Uninstall**:
+Open the cloned project folder in Terminal and run:
 
 ```sh
 ./scripts/setup.sh
 ```
 
-You can also uninstall directly:
+Choose **Diagnose** to test your setup or **Uninstall** to remove Mac Monitor
+Volume. Diagnostics are also written to `/tmp/MacMonitorVolume.log`.
 
-```sh
-./scripts/uninstall.sh
-```
+## Compatibility notes
 
-The helper restores the physical monitor output when it exits. Uninstall then
-removes only Mac Monitor Volume's launch agent, helper, and HAL bundle before
-restarting Core Audio.
+- Your monitor must support DDC/CI speaker volume control.
+- The current version supports two-channel, 48 kHz monitor audio.
+- Multiple connected monitors may not be matched correctly yet.
+- macOS updates may affect the private display-control interface used by this
+  project.
 
-Runtime diagnostics are written to `/tmp/MacMonitorVolume.log`.
+## Contributing
 
-## Current limitations
-
-- The source build is ad-hoc signed and is not a notarized release package.
-- The router adds roughly 40–60 ms of buffering latency.
-- The virtual device and physical HDMI/DisplayPort device use separate clocks.
-  Long sessions can occasionally require a dropped or silent block to
-  re-synchronize.
-- With multiple compatible displays, audio-device selection and DDC-service
-  selection are not yet paired by EDID. The first compatible external DDC
-  service may not belong to the selected audio output.
-- The DDC transport uses Apple's private `IOAVService` interface and may require
-  maintenance after macOS updates.
-
-## Contributing and licensing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidance and
-[CHANGELOG.md](CHANGELOG.md) for release history.
-
-Original project code is available under the MIT License. The HAL driver is
-derived from an Apple sample with its own included license, and the DDC
-transport is adapted from MonitorControl. See [LICENSE](LICENSE),
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and
-[Driver/APPLE_SAMPLE_LICENSE.txt](Driver/APPLE_SAMPLE_LICENSE.txt).
+Development details are in [CONTRIBUTING.md](CONTRIBUTING.md). See
+[CHANGELOG.md](CHANGELOG.md) for release history and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for licensing details.
