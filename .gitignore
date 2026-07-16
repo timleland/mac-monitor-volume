@@ -1,0 +1,22 @@
+# Build products
+/build/
+/main.plist
+/MacMonitorVolume.plist
+*.pkg
+*.dmg
+*.sha256
+
+# Signing and notarization output
+*.cer
+*.p12
+*.provisionprofile
+*.notarytool
+
+# macOS and editor files
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local logs
+*.log
