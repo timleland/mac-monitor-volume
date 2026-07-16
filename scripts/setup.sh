@@ -9,6 +9,7 @@ readonly PRODUCT_NAME="Mac Monitor Volume"
 readonly PRODUCT_ID="MacMonitorVolume"
 readonly SCRIPT_PATH="${0:A}"
 readonly RELEASE_BASE_URL="${MAC_MONITOR_VOLUME_RELEASE_URL:-}"
+readonly SOURCE_ARCHIVE_URL="${MAC_MONITOR_VOLUME_SOURCE_URL:-https://github.com/timleland/mac-monitor-volume/archive/refs/heads/master.tar.gz}"
 readonly PACKAGE_URL="$RELEASE_BASE_URL/$PRODUCT_ID-latest.pkg"
 readonly CHECKSUM_URL="$PACKAGE_URL.sha256"
 readonly DRIVER_PATH="/Library/Audio/Plug-Ins/HAL/$PRODUCT_ID.driver"
@@ -50,6 +51,45 @@ confirm() {
 project_root() {
   local candidate="${SCRIPT_PATH:h:h}"
   [[ -f "$candidate/Makefile" && -f "$candidate/Driver/Info.plist" ]] && print -r -- "$candidate"
+}
+
+bootstrap_source_checkout() {
+  local temporary archive root exit_code
+  temporary="$(mktemp -d -t mac-monitor-volume-source)"
+  archive="$temporary/source.tar.gz"
+
+  print "Downloading the latest $PRODUCT_NAME source..."
+  if ! curl -fL --progress-bar "$SOURCE_ARCHIVE_URL" -o "$archive"; then
+    find "$temporary" -mindepth 1 -delete 2>/dev/null || true
+    rmdir "$temporary" 2>/dev/null || true
+    print "${RED}The source download failed. Nothing was installed.${RESET}"
+    return 1
+  fi
+
+  if ! tar -xzf "$archive" -C "$temporary"; then
+    find "$temporary" -mindepth 1 -delete 2>/dev/null || true
+    rmdir "$temporary" 2>/dev/null || true
+    print "${RED}The source archive could not be opened. Nothing was installed.${RESET}"
+    return 1
+  fi
+
+  root="$(find "$temporary" -mindepth 1 -maxdepth 1 -type d -name 'mac-monitor-volume-*' -print -quit)"
+  if [[ -z "$root" || ! -f "$root/scripts/setup.sh" ]]; then
+    find "$temporary" -mindepth 1 -delete 2>/dev/null || true
+    rmdir "$temporary" 2>/dev/null || true
+    print "${RED}The downloaded source is incomplete. Nothing was installed.${RESET}"
+    return 1
+  fi
+
+  if /bin/zsh "$root/scripts/setup.sh"; then
+    exit_code=0
+  else
+    exit_code=$?
+  fi
+
+  find "$temporary" -mindepth 1 -delete 2>/dev/null || true
+  rmdir "$temporary" 2>/dev/null || true
+  return "$exit_code"
 }
 
 check_platform() {
@@ -256,4 +296,8 @@ main_menu() {
   done
 }
 
-main_menu
+if [[ -z "$(project_root || true)" && -z "$RELEASE_BASE_URL" ]]; then
+  bootstrap_source_checkout
+else
+  main_menu
+fi
