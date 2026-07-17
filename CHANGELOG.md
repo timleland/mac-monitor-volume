@@ -6,6 +6,7 @@ The project uses semantic versioning while the public interfaces stabilize.
 
 ## 0.5.0 - 2026-07-17
 
+- Shorten the virtual output name to the monitor name followed by `+`.
 - Remove the controlled output when its physical monitor disconnects.
 - Recreate the physical audio queue and DDC/CI connection when the monitor
   reconnects.

@@ -342,7 +342,7 @@ static void remove_proxy_safely(void) {
 static bool set_proxy_name(CFStringRef monitorName) {
     if (!monitorName) return false;
     CFStringRef controlledName = CFStringCreateWithFormat(kCFAllocatorDefault, NULL,
-                                                           CFSTR("%@ (Controlled)"),
+                                                           CFSTR("%@+"),
                                                            monitorName);
     if (!controlledName) return false;
     AudioObjectPropertyAddress address = {
