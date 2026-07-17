@@ -18,6 +18,9 @@ compatible external monitor speakers.
 4. Open **Control Center → Sound** and select the output ending in
    **(Controlled)**.
 
+The controlled output disappears when you disconnect the monitor and returns
+automatically when you reconnect it.
+
 Mac Monitor Volume currently requires an Apple Silicon Mac, macOS 13 or later,
 and monitor speakers connected over HDMI, DisplayPort, or Thunderbolt. A direct
 connection works best because some docks and adapters block DDC/CI.
