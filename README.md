@@ -15,10 +15,10 @@ compatible external monitor speakers.
    ```
 
 3. Choose **Install or update**.
-4. Open **Control Center → Sound** and select the output ending in
-   **(Controlled)**.
+4. Open **Control Center → Sound** and select the monitor output ending in
+   **+**.
 
-The controlled output disappears when you disconnect the monitor and returns
+The **+** output disappears when you disconnect the monitor and returns
 automatically when you reconnect it.
 
 Mac Monitor Volume currently requires an Apple Silicon Mac, macOS 13 or later,

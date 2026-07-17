@@ -212,7 +212,7 @@ install_product() {
     print "${YELLOW}Installation finished, but DDC/CI volume could not be verified.${RESET}"
     print "Enable DDC/CI in the monitor menu and avoid docks that block display control."
   fi
-  print "Choose the monitor output ending in “(Controlled)” in Control Center → Sound if needed."
+  print "Choose the monitor output ending in “+” in Control Center → Sound if needed."
 }
 
 diagnose_product() {

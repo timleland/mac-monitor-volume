@@ -489,7 +489,7 @@ static OSStatus	NullAudio_Initialize(AudioServerPlugInDriverRef inDriver, AudioS
 	if(gDevice_Name == NULL)
 	{
 		gDevice_Name = CFStringCreateCopy(kCFAllocatorDefault,
-									  CFSTR("External Monitor (Controlled)"));
+									  CFSTR("External Monitor+"));
 	}
 
 	//	calculate the host ticks per frame

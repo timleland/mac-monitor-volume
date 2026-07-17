@@ -56,5 +56,5 @@ fi
 echo "Audio route verified with a non-silent test sound."
 
 echo "Installed MacMonitorVolume 0.5.0."
-echo "Select the monitor output ending in ‘(Controlled)’ in Control Center if needed."
+echo "Select the monitor output ending in ‘+’ in Control Center if needed."
 echo "Logs: /tmp/MacMonitorVolume.log"
