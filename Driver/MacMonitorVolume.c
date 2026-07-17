@@ -132,9 +132,9 @@ static pthread_mutex_t						gPlugIn_StateMutex				= PTHREAD_MUTEX_INITIALIZER;
 static UInt32								gPlugIn_RefCount				= 0;
 static AudioServerPlugInHostRef				gPlugIn_Host					= NULL;
 
-#define										kBox_UID						"MacMonitorVolume_Box_UID"
+#define										kBox_UID						MMV_BOX_UID
 static CFStringRef							gBox_Name						= NULL;
-static Boolean								gBox_Acquired					= true;
+static Boolean								gBox_Acquired					= false;
 
 #define										kDevice_UID						"org.macmonitorvolume.audio.device"
 #define										kDevice_ModelUID				"org.macmonitorvolume.audio.model"
@@ -468,25 +468,8 @@ static OSStatus	NullAudio_Initialize(AudioServerPlugInDriverRef inDriver, AudioS
 	//	store the AudioServerPlugInHostRef
 	gPlugIn_Host = inHost;
 
-	//	initialize the box acquired property from the settings
-	CFPropertyListRef theSettingsData = NULL;
-	gPlugIn_Host->CopyFromStorage(gPlugIn_Host, CFSTR("box acquired"), &theSettingsData);
-	if(theSettingsData != NULL)
-	{
-		if(CFGetTypeID(theSettingsData) == CFBooleanGetTypeID())
-		{
-			gBox_Acquired = CFBooleanGetValue((CFBooleanRef)theSettingsData);
-		}
-		else if(CFGetTypeID(theSettingsData) == CFNumberGetTypeID())
-		{
-			SInt32 theValue = 0;
-			CFNumberGetValue((CFNumberRef)theSettingsData, kCFNumberSInt32Type, &theValue);
-			gBox_Acquired = theValue ? 1 : 0;
-		}
-		CFRelease(theSettingsData);
-	}
-
 	//	initialize the box name from the settings
+	CFPropertyListRef theSettingsData = NULL;
 	gPlugIn_Host->CopyFromStorage(gPlugIn_Host, CFSTR("box acquired"), &theSettingsData);
 	if(theSettingsData != NULL)
 	{
@@ -1163,10 +1146,10 @@ static OSStatus	NullAudio_GetPlugInPropertyData(AudioServerPlugInDriverRef inDri
 			}
 
 			//	Write the devices' object IDs into the return value
-			if(theNumberItemsToFetch > 1)
-			{
-				((AudioObjectID*)outData)[0] = kObjectID_Box;
-				((AudioObjectID*)outData)[0] = kObjectID_Device;
+				if(theNumberItemsToFetch > 1)
+				{
+					((AudioObjectID*)outData)[0] = kObjectID_Box;
+					((AudioObjectID*)outData)[1] = kObjectID_Device;
 			}
 			else if(theNumberItemsToFetch > 0)
 			{
@@ -1251,7 +1234,9 @@ static OSStatus	NullAudio_GetPlugInPropertyData(AudioServerPlugInDriverRef inDri
 			FailWithAction(inDataSize < sizeof(AudioObjectID), theAnswer = kAudioHardwareBadPropertySizeError, Done, "NullAudio_GetPlugInPropertyData: not enough space for the return value of kAudioPlugInPropertyTranslateUIDToDevice");
 			FailWithAction(inQualifierDataSize != sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "NullAudio_GetPlugInPropertyData: the qualifier is the wrong size for kAudioPlugInPropertyTranslateUIDToDevice");
 			FailWithAction(inQualifierData == NULL, theAnswer = kAudioHardwareBadPropertySizeError, Done, "NullAudio_GetPlugInPropertyData: no qualifier for kAudioPlugInPropertyTranslateUIDToDevice");
-			if(CFStringCompare(*((CFStringRef*)inQualifierData), CFSTR(kDevice_UID), 0) == kCFCompareEqualTo)
+			pthread_mutex_lock(&gPlugIn_StateMutex);
+			if(gBox_Acquired &&
+			   CFStringCompare(*((CFStringRef*)inQualifierData), CFSTR(kDevice_UID), 0) == kCFCompareEqualTo)
 			{
 				*((AudioObjectID*)outData) = kObjectID_Device;
 			}
@@ -1259,6 +1244,7 @@ static OSStatus	NullAudio_GetPlugInPropertyData(AudioServerPlugInDriverRef inDri
 			{
 				*((AudioObjectID*)outData) = kAudioObjectUnknown;
 			}
+			pthread_mutex_unlock(&gPlugIn_StateMutex);
 			*outDataSize = sizeof(AudioObjectID);
 			break;
 
@@ -1764,9 +1750,8 @@ static OSStatus	NullAudio_SetBoxPropertyData(AudioServerPlugInDriverRef inDriver
 				pthread_mutex_lock(&gPlugIn_StateMutex);
 				if(gBox_Acquired != (*((UInt32*)inData) != 0))
 				{
-					//	the new value is different from the old value, so save it
-					gBox_Acquired = *((UInt32*)inData) != 0;
-					gPlugIn_Host->WriteToStorage(gPlugIn_Host, CFSTR("box acquired"), gBox_Acquired ? kCFBooleanTrue : kCFBooleanFalse);
+						//	the new value is different from the old value
+						gBox_Acquired = *((UInt32*)inData) != 0;
 
 					//	and it means that this property and the device list property have changed
 					*outNumberPropertiesChanged = 2;
@@ -2311,7 +2296,9 @@ static OSStatus	NullAudio_GetDevicePropertyData(AudioServerPlugInDriverRef inDri
 			//	note uncommon for a device to be dead but still momentarily availble in the
 			//	device list. In the case of this device, it will always be alive.
 			FailWithAction(inDataSize < sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "NullAudio_GetDevicePropertyData: not enough space for the return value of kAudioDevicePropertyDeviceIsAlive for the device");
-			*((UInt32*)outData) = 1;
+			pthread_mutex_lock(&gPlugIn_StateMutex);
+			*((UInt32*)outData) = gBox_Acquired ? 1 : 0;
+			pthread_mutex_unlock(&gPlugIn_StateMutex);
 			*outDataSize = sizeof(UInt32);
 			break;
 

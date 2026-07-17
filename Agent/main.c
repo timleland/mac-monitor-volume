@@ -26,6 +26,8 @@
 #include "../Shared/AudioBridge.h"
 
 #define PROXY_UID CFSTR("org.macmonitorvolume.audio.device")
+#define BOX_UID CFSTR(MMV_BOX_UID)
+#define LEGACY_BOX_UID CFSTR("MacMonitorVolume_Box_UID")
 #define BUFFER_FRAMES 512
 #define OUTPUT_BUFFER_COUNT 4
 #define BYTES_PER_FRAME 8
@@ -42,15 +44,27 @@ extern IOReturn IOAVServiceWriteI2C(IOAVServiceRef service, uint32_t chipAddress
                                     uint32_t inputBufferSize);
 
 static AudioObjectID gProxyDevice = kAudioObjectUnknown;
+static AudioObjectID gBoxObject = kAudioObjectUnknown;
 static AudioObjectID gTargetDevice = kAudioObjectUnknown;
 static AudioQueueRef gOutputQueue = NULL;
 static IOAVServiceRef gDDCService = NULL;
 static atomic_bool gVolumeDirty = true;
 static atomic_bool gAudioPathConfirmed = false;
 static atomic_int gOutputQueueError = noErr;
+static atomic_uint_fast64_t gOutputCallbackCount = 0;
 static volatile sig_atomic_t gShouldStop = 0;
 static UInt16 gMonitorVolumeMaximum = 100;
 static bool gMonitorSupportsMuteVCP = false;
+static const AudioObjectPropertyAddress kProxyVolumeAddress = {
+    kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+    kAudioObjectPropertyScopeOutput,
+    kAudioObjectPropertyElementMain
+};
+static const AudioObjectPropertyAddress kProxyMuteAddress = {
+    kAudioDevicePropertyMute,
+    kAudioObjectPropertyScopeOutput,
+    kAudioObjectPropertyElementMain
+};
 
 static bool ddc_read_vcp_for_service(IOAVServiceRef service, UInt8 command,
                                      UInt16 *current, UInt16 *maximum);
@@ -81,6 +95,49 @@ static AudioObjectID audio_device_for_uid(CFStringRef uid) {
     OSStatus status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &address,
                                                  sizeof(uid), &uid, &size, &device);
     return status == noErr ? device : kAudioObjectUnknown;
+}
+
+static AudioObjectID audio_box_for_uid(CFStringRef uid) {
+    AudioObjectPropertyAddress address = {
+        kAudioHardwarePropertyTranslateUIDToBox,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectID box = kAudioObjectUnknown;
+    UInt32 size = sizeof(box);
+    OSStatus status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &address,
+                                                 sizeof(uid), &uid, &size, &box);
+    return status == noErr ? box : kAudioObjectUnknown;
+}
+
+static bool set_proxy_available(bool available) {
+    if (gBoxObject == kAudioObjectUnknown) {
+        gBoxObject = audio_box_for_uid(BOX_UID);
+        if (gBoxObject == kAudioObjectUnknown) {
+            gBoxObject = audio_box_for_uid(LEGACY_BOX_UID);
+        }
+    }
+    if (gBoxObject == kAudioObjectUnknown) return false;
+    AudioObjectPropertyAddress address = {
+        kAudioBoxPropertyAcquired,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 acquired = available ? 1u : 0u;
+    OSStatus status = AudioObjectSetPropertyData(gBoxObject, &address, 0, NULL,
+                                                  sizeof(acquired), &acquired);
+    if (status != noErr) print_osstatus(available ? "publish controlled output"
+                                                  : "remove controlled output", status);
+    return status == noErr;
+}
+
+static AudioObjectID wait_for_proxy_device(void) {
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        AudioObjectID device = audio_device_for_uid(PROXY_UID);
+        if (device != kAudioObjectUnknown) return device;
+        usleep(50000);
+    }
+    return kAudioObjectUnknown;
 }
 
 static CFStringRef copy_device_string(AudioObjectID device,
@@ -156,6 +213,19 @@ static bool is_monitor_audio_transport(UInt32 transport) {
            transport == kAudioDeviceTransportTypeThunderbolt;
 }
 
+static bool is_monitor_audio_device(AudioObjectID device) {
+    if (device == kAudioObjectUnknown || device_output_channel_count(device) == 0) {
+        return false;
+    }
+    UInt32 alive = 0;
+    UInt32 transport = 0;
+    return get_device_uint32(device, kAudioDevicePropertyDeviceIsAlive,
+                             kAudioObjectPropertyScopeGlobal, &alive) && alive != 0 &&
+           get_device_uint32(device, kAudioDevicePropertyTransportType,
+                             kAudioObjectPropertyScopeGlobal, &transport) &&
+           is_monitor_audio_transport(transport);
+}
+
 static AudioObjectID find_monitor_audio_device(void) {
     AudioObjectPropertyAddress address = {
         kAudioHardwarePropertyDevices,
@@ -195,6 +265,47 @@ static AudioObjectID find_monitor_audio_device(void) {
     return fallback;
 }
 
+static AudioObjectID find_fallback_output_device(void) {
+    AudioObjectPropertyAddress address = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, NULL,
+                                       &size) != noErr || size == 0) {
+        return kAudioObjectUnknown;
+    }
+    AudioObjectID *devices = calloc(1, size);
+    if (!devices) return kAudioObjectUnknown;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL,
+                                   &size, devices) != noErr) {
+        free(devices);
+        return kAudioObjectUnknown;
+    }
+
+    AudioObjectID proxy = gProxyDevice != kAudioObjectUnknown
+        ? gProxyDevice : audio_device_for_uid(PROXY_UID);
+    AudioObjectID fallback = kAudioObjectUnknown;
+    UInt32 count = size / sizeof(AudioObjectID);
+    for (UInt32 i = 0; i < count; ++i) {
+        if (devices[i] == proxy || device_output_channel_count(devices[i]) == 0) continue;
+        UInt32 alive = 0;
+        if (!get_device_uint32(devices[i], kAudioDevicePropertyDeviceIsAlive,
+                               kAudioObjectPropertyScopeGlobal, &alive) || alive == 0) continue;
+        UInt32 transport = 0;
+        if (get_device_uint32(devices[i], kAudioDevicePropertyTransportType,
+                              kAudioObjectPropertyScopeGlobal, &transport) &&
+            transport == kAudioDeviceTransportTypeBuiltIn) {
+            fallback = devices[i];
+            break;
+        }
+        if (fallback == kAudioObjectUnknown) fallback = devices[i];
+    }
+    free(devices);
+    return fallback;
+}
+
 static bool set_default_device(AudioObjectID device) {
     const AudioObjectPropertySelector selectors[] = {
         kAudioHardwarePropertyDefaultOutputDevice,
@@ -215,6 +326,17 @@ static bool set_default_device(AudioObjectID device) {
         }
     }
     return success;
+}
+
+static void remove_proxy_safely(void) {
+    AudioObjectID proxy = gProxyDevice != kAudioObjectUnknown
+        ? gProxyDevice : audio_device_for_uid(PROXY_UID);
+    if (proxy != kAudioObjectUnknown && default_output_device() == proxy) {
+        AudioObjectID fallback = is_monitor_audio_device(gTargetDevice)
+            ? gTargetDevice : find_fallback_output_device();
+        if (fallback != kAudioObjectUnknown) (void)set_default_device(fallback);
+    }
+    (void)set_proxy_available(false);
 }
 
 static bool set_proxy_name(CFStringRef monitorName) {
@@ -477,6 +599,7 @@ static bool read_audio_bridge(Float32 *samples, UInt32 frameCount) {
 static void output_queue_callback(void *userData, AudioQueueRef queue,
                                   AudioQueueBufferRef buffer) {
     (void)userData;
+    atomic_fetch_add_explicit(&gOutputCallbackCount, 1, memory_order_relaxed);
     UInt32 frameCount = buffer->mAudioDataBytesCapacity / BYTES_PER_FRAME;
     bool nonSilent = read_audio_bridge((Float32 *)buffer->mAudioData, frameCount);
     buffer->mAudioDataByteSize = frameCount * BYTES_PER_FRAME;
@@ -555,6 +678,112 @@ static void stop_audio_queues(void) {
     }
 }
 
+static void release_ddc_service(void) {
+    if (gDDCService) {
+        CFRelease(gDDCService);
+        gDDCService = NULL;
+    }
+}
+
+static void deactivate_route(bool removeProxy) {
+    if (gProxyDevice != kAudioObjectUnknown) {
+        AudioObjectRemovePropertyListener(gProxyDevice, &kProxyVolumeAddress,
+                                          volume_property_changed, NULL);
+        AudioObjectRemovePropertyListener(gProxyDevice, &kProxyMuteAddress,
+                                          volume_property_changed, NULL);
+    }
+    stop_audio_queues();
+
+    if (gProxyDevice != kAudioObjectUnknown &&
+        default_output_device() == gProxyDevice &&
+        is_monitor_audio_device(gTargetDevice)) {
+        (void)set_default_device(gTargetDevice);
+    }
+
+    release_ddc_service();
+    if (removeProxy) remove_proxy_safely();
+    gProxyDevice = kAudioObjectUnknown;
+    gTargetDevice = kAudioObjectUnknown;
+    gMonitorVolumeMaximum = 100;
+    gMonitorSupportsMuteVCP = false;
+    atomic_store_explicit(&gVolumeDirty, true, memory_order_release);
+    atomic_store_explicit(&gAudioPathConfirmed, false, memory_order_release);
+    atomic_store_explicit(&gOutputQueueError, noErr, memory_order_release);
+    atomic_store_explicit(&gOutputCallbackCount, 0, memory_order_release);
+}
+
+static bool activate_route(AudioObjectID targetDevice) {
+    gTargetDevice = targetDevice;
+    if (!set_proxy_available(true)) goto Failed;
+    gProxyDevice = wait_for_proxy_device();
+    if (gProxyDevice == kAudioObjectUnknown) {
+        fprintf(stderr, "The controlled monitor output did not appear after it was published.\n");
+        goto Failed;
+    }
+
+    CFStringRef targetName = copy_device_string(gTargetDevice, kAudioObjectPropertyName);
+    if (targetName) {
+        CFStringRef friendlyName = copy_friendly_monitor_name(targetName);
+        (void)set_proxy_name(friendlyName ? friendlyName : targetName);
+        if (friendlyName) CFRelease(friendlyName);
+        char name[256] = {0};
+        if (CFStringGetCString(targetName, name, sizeof(name), kCFStringEncodingUTF8)) {
+            fprintf(stderr, "Detected monitor audio output: %s.\n", name);
+        }
+        CFRelease(targetName);
+    }
+
+    gDDCService = create_volume_ddc_service();
+    if (!gDDCService) {
+        fprintf(stderr, "No external display with DDC/CI speaker-volume support was detected.\n");
+        goto Failed;
+    }
+
+    UInt16 current = 0, maximum = 0;
+    if (ddc_read_vcp(VCP_AUDIO_VOLUME, &current, &maximum) && maximum > 0) {
+        gMonitorVolumeMaximum = maximum;
+        Float32 initial = (Float32)current / (Float32)maximum;
+        if (initial > 1.0f) initial = 1.0f;
+        (void)set_proxy_volume(initial);
+    }
+    UInt16 muteCurrent = 0, muteMaximum = 0;
+    gMonitorSupportsMuteVCP = ddc_read_vcp(VCP_AUDIO_MUTE, &muteCurrent, &muteMaximum) &&
+                              (muteCurrent == 1 || muteCurrent == 2);
+
+    if (AudioObjectAddPropertyListener(gProxyDevice, &kProxyVolumeAddress,
+                                       volume_property_changed, NULL) != noErr ||
+        AudioObjectAddPropertyListener(gProxyDevice, &kProxyMuteAddress,
+                                       volume_property_changed, NULL) != noErr) {
+        fprintf(stderr, "Could not observe the controlled output's volume controls.\n");
+        goto Failed;
+    }
+
+    atomic_store_explicit(&gOutputCallbackCount, 0, memory_order_release);
+    if (!configure_audio_queues()) goto Failed;
+    if (!set_default_device(gProxyDevice)) goto Failed;
+
+    // Selecting the proxy can recreate the display's DDC service. Always use a
+    // fresh service for the newly connected monitor.
+    IOAVServiceRef refreshedDDCService = create_volume_ddc_service();
+    if (refreshedDDCService) {
+        release_ddc_service();
+        gDDCService = refreshedDDCService;
+        if (ddc_read_vcp(VCP_AUDIO_VOLUME, &current, &maximum) && maximum > 0) {
+            gMonitorVolumeMaximum = maximum;
+        }
+    }
+
+    atomic_store_explicit(&gVolumeDirty, true, memory_order_release);
+    atomic_store_explicit(&gAudioPathConfirmed, false, memory_order_release);
+    atomic_store_explicit(&gOutputQueueError, noErr, memory_order_release);
+    fprintf(stderr, "MacMonitorVolume active: native macOS volume now controls the detected monitor.\n");
+    return true;
+
+Failed:
+    deactivate_route(true);
+    return false;
+}
+
 static void handle_signal(int signalNumber) {
     (void)signalNumber;
     gShouldStop = 1;
@@ -594,14 +823,23 @@ static int probe_ddc(bool testWrite) {
 }
 
 static int probe_audio_bridge(void) {
-    gProxyDevice = audio_device_for_uid(PROXY_UID);
+    int result = 1;
+    gBoxObject = audio_box_for_uid(BOX_UID);
+    if (gBoxObject == kAudioObjectUnknown) {
+        gBoxObject = audio_box_for_uid(LEGACY_BOX_UID);
+    }
+    if (gBoxObject == kAudioObjectUnknown || !set_proxy_available(true)) {
+        fprintf(stderr, "MacMonitorVolume audio box is unavailable.\n");
+        return 1;
+    }
+    gProxyDevice = wait_for_proxy_device();
     if (gProxyDevice == kAudioObjectUnknown) {
         fprintf(stderr, "MacMonitorVolume audio device is unavailable.\n");
-        return 1;
+        goto Done;
     }
     if (!audio_bridge_is_available()) {
         fprintf(stderr, "MacMonitorVolume audio bridge property is unavailable.\n");
-        return 1;
+        goto Done;
     }
     Float32 samples[MMV_AUDIO_TRANSFER_FRAMES * MMV_AUDIO_CHANNELS] = {0};
     AudioObjectPropertyAddress address = {
@@ -619,10 +857,15 @@ static int probe_audio_bridge(void) {
     if (propertyValue) CFRelease(propertyValue);
     if (!valid) {
         print_osstatus("read HAL audio bridge", status);
-        return 1;
+        goto Done;
     }
     printf("Core Audio bridge is available (%zu-byte transfer).\n", sizeof(samples));
-    return 0;
+    result = 0;
+
+Done:
+    remove_proxy_safely();
+    gProxyDevice = kAudioObjectUnknown;
+    return result;
 }
 
 int main(int argc, const char *argv[]) {
@@ -633,103 +876,84 @@ int main(int argc, const char *argv[]) {
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
 
-    gProxyDevice = audio_device_for_uid(PROXY_UID);
-    if (gProxyDevice == kAudioObjectUnknown) {
-        fprintf(stderr, "MacMonitorVolume audio device is unavailable; install the HAL driver and restart Core Audio.\n");
+    gBoxObject = audio_box_for_uid(BOX_UID);
+    if (gBoxObject == kAudioObjectUnknown) {
+        gBoxObject = audio_box_for_uid(LEGACY_BOX_UID);
+    }
+    if (gBoxObject == kAudioObjectUnknown) {
+        fprintf(stderr, "MacMonitorVolume audio box is unavailable; install the HAL driver and restart Core Audio.\n");
         return 2;
     }
-    gTargetDevice = find_monitor_audio_device();
-    if (gTargetDevice == kAudioObjectUnknown) {
-        fprintf(stderr, "No physical HDMI, DisplayPort, or Thunderbolt monitor audio output was detected.\n");
-        return 3;
-    }
-    CFStringRef targetName = copy_device_string(gTargetDevice, kAudioObjectPropertyName);
-    if (targetName) {
-        CFStringRef friendlyName = copy_friendly_monitor_name(targetName);
-        (void)set_proxy_name(friendlyName ? friendlyName : targetName);
-        if (friendlyName) CFRelease(friendlyName);
-        char name[256] = {0};
-        if (CFStringGetCString(targetName, name, sizeof(name), kCFStringEncodingUTF8)) {
-            fprintf(stderr, "Detected monitor audio output: %s.\n", name);
-        }
-        CFRelease(targetName);
-    }
+    // Clear any stale output left by a previous helper or monitor connection.
+    remove_proxy_safely();
 
-    gDDCService = create_volume_ddc_service();
-    if (!gDDCService) {
-        fprintf(stderr, "No external display with DDC/CI speaker-volume support was detected.\n");
-        return 4;
-    }
-
-    UInt16 current = 0, maximum = 0;
-    if (ddc_read_vcp(VCP_AUDIO_VOLUME, &current, &maximum) && maximum > 0) {
-        gMonitorVolumeMaximum = maximum;
-        Float32 initial = (Float32)current / (Float32)maximum;
-        if (initial > 1.0f) initial = 1.0f;
-        set_proxy_volume(initial);
-    }
-    UInt16 muteCurrent = 0, muteMaximum = 0;
-    gMonitorSupportsMuteVCP = ddc_read_vcp(VCP_AUDIO_MUTE, &muteCurrent, &muteMaximum) &&
-                              (muteCurrent == 1 || muteCurrent == 2);
-
-    AudioObjectPropertyAddress volumeAddress = {
-        kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-        kAudioObjectPropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectPropertyAddress muteAddress = {
-        kAudioDevicePropertyMute,
-        kAudioObjectPropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectAddPropertyListener(gProxyDevice, &volumeAddress,
-                                   volume_property_changed, NULL);
-    AudioObjectAddPropertyListener(gProxyDevice, &muteAddress,
-                                   volume_property_changed, NULL);
-
-    if (!configure_audio_queues()) {
-        set_default_device(gTargetDevice);
-        CFRelease(gDDCService);
-        return 5;
-    }
-    if (!set_default_device(gProxyDevice)) {
-        stop_audio_queues();
-        CFRelease(gDDCService);
-        return 6;
-    }
-
-    // Switching the default audio device can replace the underlying DCPAV service.
-    IOAVServiceRef refreshedDDCService = create_volume_ddc_service();
-    if (refreshedDDCService) {
-        CFRelease(gDDCService);
-        gDDCService = refreshedDDCService;
-        if (ddc_read_vcp(VCP_AUDIO_VOLUME, &current, &maximum) && maximum > 0) {
-            gMonitorVolumeMaximum = maximum;
-        }
-    }
-    atomic_store(&gVolumeDirty, true);
-
-    fprintf(stderr, "MacMonitorVolume active: native macOS volume now controls the detected monitor.\n");
+    bool waitingReported = false;
     bool reportedAudioPath = false;
+    int retryTicks = 0;
+    int stalledQueueTicks = 0;
+    uint_fast64_t lastCallbackCount = 0;
+
     while (!gShouldStop) {
-        if (atomic_exchange(&gVolumeDirty, false)) sync_monitor_volume();
-        if (!reportedAudioPath && atomic_load_explicit(&gAudioPathConfirmed,
-                                                        memory_order_acquire)) {
-            fprintf(stderr, "Audio path confirmed: non-silent samples were submitted to the detected monitor output.\n");
-            reportedAudioPath = true;
+        if (gTargetDevice == kAudioObjectUnknown) {
+            AudioObjectID target = find_monitor_audio_device();
+            if (target == kAudioObjectUnknown) {
+                if (!waitingReported) {
+                    fprintf(stderr, "No compatible monitor audio output is connected; controlled output removed.\n");
+                    waitingReported = true;
+                }
+            } else if (retryTicks > 0) {
+                --retryTicks;
+            } else if (activate_route(target)) {
+                waitingReported = false;
+                reportedAudioPath = false;
+                stalledQueueTicks = 0;
+                lastCallbackCount = atomic_load_explicit(&gOutputCallbackCount,
+                                                         memory_order_acquire);
+            } else {
+                fprintf(stderr, "Monitor route is not ready; retrying.\n");
+                retryTicks = 20;
+            }
+        } else if (!is_monitor_audio_device(gTargetDevice)) {
+            fprintf(stderr, "Monitor disconnected; stopping audio route and removing controlled output.\n");
+            deactivate_route(true);
+            waitingReported = false;
+            reportedAudioPath = false;
+            retryTicks = 0;
+            stalledQueueTicks = 0;
+            lastCallbackCount = 0;
+        } else {
+            if (atomic_exchange_explicit(&gVolumeDirty, false, memory_order_acq_rel)) {
+                sync_monitor_volume();
+            }
+            if (!reportedAudioPath && atomic_load_explicit(&gAudioPathConfirmed,
+                                                            memory_order_acquire)) {
+                fprintf(stderr, "Audio path confirmed: non-silent samples were submitted to the detected monitor output.\n");
+                reportedAudioPath = true;
+            }
+
+            OSStatus queueError = atomic_exchange_explicit(&gOutputQueueError, noErr,
+                                                            memory_order_acq_rel);
+            uint_fast64_t callbackCount = atomic_load_explicit(&gOutputCallbackCount,
+                                                               memory_order_acquire);
+            stalledQueueTicks = callbackCount == lastCallbackCount
+                ? stalledQueueTicks + 1 : 0;
+            lastCallbackCount = callbackCount;
+            if (queueError != noErr || stalledQueueTicks >= 20) {
+                if (queueError != noErr) {
+                    print_osstatus("route monitor audio", queueError);
+                } else {
+                    fprintf(stderr, "Monitor audio queue stopped responding; rebuilding route.\n");
+                }
+                deactivate_route(true);
+                reportedAudioPath = false;
+                retryTicks = 5;
+                stalledQueueTicks = 0;
+                lastCallbackCount = 0;
+            }
         }
-        OSStatus queueError = atomic_exchange_explicit(&gOutputQueueError, noErr,
-                                                        memory_order_acq_rel);
-        if (queueError != noErr) print_osstatus("route monitor audio", queueError);
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
     }
 
-    set_default_device(gTargetDevice);
-    stop_audio_queues();
-    AudioObjectRemovePropertyListener(gProxyDevice, &volumeAddress,
-                                      volume_property_changed, NULL);
-    AudioObjectRemovePropertyListener(gProxyDevice, &muteAddress,
-                                      volume_property_changed, NULL);
-    CFRelease(gDDCService);
+    deactivate_route(true);
     return 0;
 }

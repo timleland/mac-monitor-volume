@@ -4,6 +4,15 @@ All notable changes to Mac Monitor Volume are documented here.
 
 The project uses semantic versioning while the public interfaces stabilize.
 
+## 0.5.0 - 2026-07-17
+
+- Remove the controlled output when its physical monitor disconnects.
+- Recreate the physical audio queue and DDC/CI connection when the monitor
+  reconnects.
+- Restore a physical output before removing a controlled output that is in use.
+- Detect and rebuild an audio queue that stops responding after a display
+  connection change.
+
 ## 0.4.3 - 2026-07-16
 
 - Publish an output-only virtual Core Audio device without microphone access.

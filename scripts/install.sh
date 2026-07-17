@@ -55,6 +55,6 @@ if ! grep -q "Audio path confirmed" /tmp/MacMonitorVolume.log 2>/dev/null; then
 fi
 echo "Audio route verified with a non-silent test sound."
 
-echo "Installed MacMonitorVolume 0.4.3."
+echo "Installed MacMonitorVolume 0.5.0."
 echo "Select the monitor output ending in ‘(Controlled)’ in Control Center if needed."
 echo "Logs: /tmp/MacMonitorVolume.log"
